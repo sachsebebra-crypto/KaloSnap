@@ -1,0 +1,1366 @@
+import React, { useState, useRef, useEffect } from 'react';
+import { Camera, Upload, List, CalendarDays, Download, PlusCircle, CheckCircle2, Utensils, RefreshCcw, Activity, User, Flame, Trash2, Pencil, ChevronRight, ChevronLeft, Dumbbell, X, BarChart2, Database } from 'lucide-react';
+import { initializeApp } from 'firebase/app';
+import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from 'firebase/auth';
+import { getFirestore, doc, setDoc, deleteDoc, onSnapshot, collection } from 'firebase/firestore';
+import { Bar, XAxis, YAxis, CartesianGrid, Tooltip as RechartsTooltip, ResponsiveContainer, Line, ComposedChart } from 'recharts';
+
+// --- PWA / Web-App Setup (Sofortige Ausführung) ---
+if (typeof document !== 'undefined') {
+  const addMeta = (name, content) => {
+    if (!document.querySelector(`meta[name="${name}"]`)) {
+      const meta = document.createElement('meta');
+      meta.name = name;
+      meta.content = content;
+      document.head.appendChild(meta);
+    }
+  };
+
+  // iOS & Android Meta Tags
+  addMeta('apple-mobile-web-app-capable', 'yes');
+  addMeta('mobile-web-app-capable', 'yes');
+  addMeta('apple-mobile-web-app-status-bar-style', 'black-translucent');
+  addMeta('apple-mobile-web-app-title', 'KaloSnap');
+
+  // Dynamisches Manifest
+  if (!document.querySelector('link[rel="manifest"]')) {
+    const manifest = {
+      name: "Nanis KaloSnap",
+      short_name: "KaloSnap",
+      display: "standalone",
+      start_url: window.location.href, // Verwendet die exakte aktuelle URL
+      background_color: "#ffffff",
+      theme_color: "#059669",
+      icons: [
+        {
+          src: "data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>🥑</text></svg>",
+          sizes: "192x192",
+          type: "image/svg+xml"
+        }
+      ]
+    };
+    const manifestBlob = new Blob([JSON.stringify(manifest)], {type: 'application/json'});
+    const manifestUrl = URL.createObjectURL(manifestBlob);
+    const linkManifest = document.createElement('link');
+    linkManifest.rel = 'manifest';
+    linkManifest.href = manifestUrl;
+    document.head.appendChild(linkManifest);
+  }
+}
+
+// --- API Helper & Konstanten ---
+const API_KEY = ""; // Wird von der Laufzeitumgebung bereitgestellt
+
+const getNutriColor = (score) => {
+  switch(score?.toUpperCase()) {
+    case 'A': return 'bg-[#038141] text-white';
+    case 'B': return 'bg-[#85BB2F] text-white';
+    case 'C': return 'bg-[#FECB02] text-yellow-900';
+    case 'D': return 'bg-[#EE8100] text-white';
+    case 'E': return 'bg-[#E63E11] text-white';
+    default: return 'bg-gray-200 text-gray-600';
+  }
+};
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+async function analyzeFoodImageWithRetry(base64Image, retries = 5) {
+  const delays = [1000, 2000, 4000, 8000, 16000];
+  let attempt = 0;
+
+  while (attempt < retries) {
+    try {
+      const response = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-09-2025:generateContent?key=${API_KEY}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            contents: [
+              {
+                role: 'user',
+                parts: [
+                  { 
+                    text: `Du bist ein Ernährungsexperte. Analysiere dieses Foto einer Mahlzeit.
+                    1. Identifiziere alle sichtbaren Lebensmittel.
+                    2. Schätze die Menge als Zahl (z.B. 150) und die Einheit separat (z.B. "g" oder "Stück").
+                    3. Berechne die ungefähren Kalorien, Protein, Kohlenhydrate und Fette für diese geschätzte Menge.
+                    4. Schätze für jede Zutat und für die gesamte Mahlzeit einen realistischen Nutri-Score (A, B, C, D oder E).
+                    Gib das Ergebnis STRIKT im vorgegebenen JSON-Format zurück.` 
+                  },
+                  {
+                    inlineData: {
+                      mimeType: 'image/jpeg',
+                      data: base64Image
+                    }
+                  }
+                ]
+              }
+            ],
+            generationConfig: {
+              responseMimeType: 'application/json',
+              responseSchema: {
+                type: 'OBJECT',
+                properties: {
+                  items: {
+                    type: 'ARRAY',
+                    items: {
+                      type: 'OBJECT',
+                      properties: {
+                        name: { type: 'STRING' },
+                        menge: { type: 'NUMBER' },
+                        einheit: { type: 'STRING' },
+                        kalorien: { type: 'INTEGER' },
+                        protein: { type: 'INTEGER' },
+                        kohlenhydrate: { type: 'INTEGER' },
+                        fette: { type: 'INTEGER' },
+                        nutriscore: { type: 'STRING' }
+                      },
+                      required: ["name", "menge", "einheit", "kalorien", "protein", "kohlenhydrate", "fette", "nutriscore"]
+                    }
+                  },
+                  beschreibung: { type: 'STRING' },
+                  gesamtNutriscore: { type: 'STRING' }
+                },
+                required: ["items", "beschreibung", "gesamtNutriscore"]
+              }
+            }
+          })
+        }
+      );
+
+      if (!response.ok) throw new Error(`HTTP error! status: ${response.status}`);
+
+      const result = await response.json();
+      const textResponse = result.candidates?.[0]?.content?.parts?.[0]?.text;
+      
+      if (!textResponse) throw new Error("Keine Daten von der API erhalten.");
+      return JSON.parse(textResponse);
+      
+    } catch (error) {
+      attempt++;
+      if (attempt >= retries) throw new Error("Konnte das Bild nach mehreren Versuchen nicht analysieren.");
+      await sleep(delays[attempt - 1]);
+    }
+  }
+}
+
+async function analyzeFoodTextWithRetry(foodText, retries = 5) {
+  const delays = [1000, 2000, 4000, 8000, 16000];
+  let attempt = 0;
+
+  while (attempt < retries) {
+    try {
+      const response = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-09-2025:generateContent?key=${API_KEY}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            contents: [
+              {
+                role: 'user',
+                parts: [
+                  { 
+                    text: `Du bist ein Ernährungsexperte. Der Nutzer hat folgendes Lebensmittel eingegeben: "${foodText}".
+                    1. Identifiziere das Lebensmittel.
+                    2. Schätze eine realistische Standardmenge (z.B. wenn der Nutzer "1 Apfel" sagt, schätze das Gewicht in Gramm, z.B. 150g). Wenn keine Menge genannt wurde, nimm eine typische Portion an.
+                    3. Berechne die ungefähren Kalorien, Protein, Kohlenhydrate und Fette für diese Menge.
+                    4. Schätze für die Zutat und für die gesamte Mahlzeit einen realistischen Nutri-Score (A, B, C, D oder E).
+                    Gib das Ergebnis STRIKT im vorgegebenen JSON-Format zurück.` 
+                  }
+                ]
+              }
+            ],
+            generationConfig: {
+              responseMimeType: 'application/json',
+              responseSchema: {
+                type: 'OBJECT',
+                properties: {
+                  items: {
+                    type: 'ARRAY',
+                    items: {
+                      type: 'OBJECT',
+                      properties: {
+                        name: { type: 'STRING' },
+                        menge: { type: 'NUMBER' },
+                        einheit: { type: 'STRING' },
+                        kalorien: { type: 'INTEGER' },
+                        protein: { type: 'INTEGER' },
+                        kohlenhydrate: { type: 'INTEGER' },
+                        fette: { type: 'INTEGER' },
+                        nutriscore: { type: 'STRING' }
+                      },
+                      required: ["name", "menge", "einheit", "kalorien", "protein", "kohlenhydrate", "fette", "nutriscore"]
+                    }
+                  },
+                  beschreibung: { type: 'STRING' },
+                  gesamtNutriscore: { type: 'STRING' }
+                },
+                required: ["items", "beschreibung", "gesamtNutriscore"]
+              }
+            }
+          })
+        }
+      );
+
+      if (!response.ok) throw new Error(`HTTP error! status: ${response.status}`);
+
+      const result = await response.json();
+      const textResponse = result.candidates?.[0]?.content?.parts?.[0]?.text;
+      
+      if (!textResponse) throw new Error("Keine Daten von der API erhalten.");
+      return JSON.parse(textResponse);
+      
+    } catch (error) {
+      attempt++;
+      if (attempt >= retries) throw new Error("Konnte den Text nach mehreren Versuchen nicht analysieren.");
+      await sleep(delays[attempt - 1]);
+    }
+  }
+}
+
+async function generateFoodImageWithRetry(foodText, retries = 3) {
+  const delays = [1000, 2000, 4000];
+  let attempt = 0;
+
+  while (attempt < retries) {
+    try {
+      const payload = { 
+        // Wir setzen einen "Food Photography" Stil davor, damit die Ergebnisse appetitlich aussehen
+        instances: { prompt: `A realistic, highly detailed, appetizing food photography of: ${foodText}, centered, natural lighting, clean background` }, 
+        parameters: { sampleCount: 1 } 
+      };
+      const response = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/imagen-4.0-generate-001:predict?key=${API_KEY}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload)
+        }
+      );
+
+      if (!response.ok) throw new Error(`HTTP error! status: ${response.status}`);
+
+      const result = await response.json();
+      if (result.predictions && result.predictions.length > 0 && result.predictions[0].bytesBase64Encoded) {
+        return `data:image/jpeg;base64,${result.predictions[0].bytesBase64Encoded}`;
+      }
+      throw new Error("Kein Bild generiert");
+    } catch (error) {
+      attempt++;
+      if (attempt >= retries) throw error;
+      await sleep(delays[attempt - 1]);
+    }
+  }
+}
+
+async function analyzeExerciseWithAI(exerciseText, userWeight, retries = 3) {
+  const delays = [1000, 2000, 4000];
+  let attempt = 0;
+
+  while (attempt < retries) {
+    try {
+      const response = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-09-2025:generateContent?key=${API_KEY}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            contents: [
+              {
+                role: 'user',
+                parts: [
+                  { 
+                    text: `Du bist ein Sportwissenschaftler. Der Nutzer wiegt ${userWeight} kg und hat folgenden Sport gemacht: "${exerciseText}".
+                    1. Identifiziere die Sportart.
+                    2. Extrahiere die Dauer in Minuten. Falls keine Dauer genannt wird, nimm 30 Minuten an.
+                    3. Bestimme den typischen MET-Wert (Metabolic Equivalent of Task) für diese Aktivität.
+                    4. Berechne die verbrannten Kalorien (Formel: MET * Gewicht in kg * (Dauer in Minuten / 60)).
+                    Gib das Ergebnis STRIKT im vorgegebenen JSON-Format zurück.` 
+                  }
+                ]
+              }
+            ],
+            generationConfig: {
+              responseMimeType: 'application/json',
+              responseSchema: {
+                type: 'OBJECT',
+                properties: {
+                  name: { type: 'STRING', description: "Erkannte Sportart (z.B. Joggen, Schwimmen)" },
+                  dauer: { type: 'INTEGER', description: "Dauer in Minuten" },
+                  kalorien: { type: 'INTEGER', description: "Berechnete verbrannte Kalorien" }
+                },
+                required: ["name", "dauer", "kalorien"]
+              }
+            }
+          })
+        }
+      );
+
+      if (!response.ok) throw new Error(`HTTP error! status: ${response.status}`);
+
+      const result = await response.json();
+      const textResponse = result.candidates?.[0]?.content?.parts?.[0]?.text;
+      
+      if (!textResponse) throw new Error("Keine Daten von der API erhalten.");
+      return JSON.parse(textResponse);
+      
+    } catch (error) {
+      attempt++;
+      if (attempt >= retries) throw new Error("Konnte den Sport nach mehreren Versuchen nicht analysieren.");
+      await sleep(delays[attempt - 1]);
+    }
+  }
+}
+
+const compressImage = (base64Str, maxWidth = 500, maxHeight = 500) => {
+  return new Promise((resolve) => {
+    let img = new window.Image();
+    img.src = base64Str;
+    img.onload = () => {
+      let canvas = document.createElement('canvas');
+      let width = img.width;
+      let height = img.height;
+
+      if (width > height) {
+        if (width > maxWidth) {
+          height *= maxWidth / width;
+          width = maxWidth;
+        }
+      } else {
+        if (height > maxHeight) {
+          width *= maxHeight / height;
+          height = maxHeight;
+        }
+      }
+
+      canvas.width = width;
+      canvas.height = height;
+      let ctx = canvas.getContext('2d');
+      ctx.drawImage(img, 0, 0, width, height);
+      resolve(canvas.toDataURL('image/jpeg', 0.6)); 
+    };
+  });
+};
+
+// --- Firebase Init ---
+const firebaseConfig = typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : {};
+const app = initializeApp(firebaseConfig);
+const auth = getAuth(app);
+const db = getFirestore(app);
+const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+
+// --- Hauptkomponente ---
+export default function App() {
+  const [user, setUser] = useState(null);
+  const [activeTab, setActiveTab] = useState('scan');
+  
+  const [selectedImageStr, setSelectedImageStr] = useState(null);
+  const [isAnalyzing, setIsAnalyzing] = useState(false);
+  const [analysisResult, setAnalysisResult] = useState(null);
+  const [errorMessage, setErrorMessage] = useState('');
+  
+  const [manualFoodName, setManualFoodName] = useState('');
+  const [isAnalyzingText, setIsAnalyzingText] = useState(false);
+  
+  const fileInputRef = useRef(null);
+
+  const [editingItemIndex, setEditingItemIndex] = useState(null);
+  const [editItemData, setEditItemData] = useState(null);
+  const [baseEditItemData, setBaseEditItemData] = useState(null);
+  const [isFetchingFoodData, setIsFetchingFoodData] = useState(false);
+
+  const updateItemFromAI = async () => {
+    if (!editItemData?.name) return;
+    setIsFetchingFoodData(true);
+    try {
+      const response = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-09-2025:generateContent?key=${API_KEY}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            contents: [{
+              role: 'user',
+              parts: [{ text: `Ermittle die realistischen Nährwerte für exakt ${editItemData.menge} ${editItemData.einheit} von dem Lebensmittel "${editItemData.name}". Antworte STRIKT als JSON.` }]
+            }],
+            generationConfig: {
+              responseMimeType: 'application/json',
+              responseSchema: {
+                type: 'OBJECT',
+                properties: {
+                  kalorien: { type: 'INTEGER' },
+                  protein: { type: 'INTEGER' },
+                  kohlenhydrate: { type: 'INTEGER' },
+                  fette: { type: 'INTEGER' },
+                  nutriscore: { type: 'STRING' }
+                },
+                required: ["kalorien", "protein", "kohlenhydrate", "fette", "nutriscore"]
+              }
+            }
+          })
+        }
+      );
+      if(!response.ok) throw new Error("API Fehler");
+      const result = await response.json();
+      const textRes = result.candidates?.[0]?.content?.parts?.[0]?.text;
+      const data = JSON.parse(textRes);
+      
+      const updated = {
+        ...editItemData,
+        kalorien: data.kalorien || 0,
+        protein: data.protein || 0,
+        kohlenhydrate: data.kohlenhydrate || 0,
+        fette: data.fette || 0,
+        nutriscore: data.nutriscore || editItemData.nutriscore
+      };
+      setEditItemData(updated);
+      setBaseEditItemData(updated);
+    } catch (error) {
+      console.error(error);
+      setErrorMessage("Konnte Daten nicht aus der KI-Datenbank laden.");
+    } finally {
+      setIsFetchingFoodData(false);
+    }
+  };
+
+  const saveItemEdit = () => {
+    setAnalysisResult(prev => {
+      const newItems = [...prev.items];
+      newItems[editingItemIndex] = { ...editItemData };
+      const newOrig = [...prev.originalItems];
+      newOrig[editingItemIndex] = { ...editItemData };
+      return { ...prev, items: newItems, originalItems: newOrig };
+    });
+    setEditingItemIndex(null);
+    setEditItemData(null);
+    setBaseEditItemData(null);
+  };
+
+  const [mealsHistory, setMealsHistory] = useState([]);
+  const [editingMealId, setEditingMealId] = useState(null);
+  const [selectedHistoryDate, setSelectedHistoryDate] = useState(null);
+
+  const [activitiesHistory, setActivitiesHistory] = useState([]);
+  const [isAddingActivity, setIsAddingActivity] = useState(false);
+  const [newActivity, setNewActivity] = useState({ name: '', burnedCalories: '', duration: '' });
+  const [activityCalsPerMinute, setActivityCalsPerMinute] = useState(null);
+  const [isAnalyzingActivity, setIsAnalyzingActivity] = useState(false);
+  const [activityError, setActivityError] = useState('');
+
+  const [chartView, setChartView] = useState('week');
+
+  const [profile, setProfile] = useState({
+    gender: 'female',
+    age: 30,
+    weight: 65,
+    height: 165,
+    activityLevel: 1.375,
+    goal: 0 
+  });
+
+  // --- Firebase Auth & Sync ---
+  useEffect(() => {
+    const initAuth = async () => {
+      try {
+        if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
+          await signInWithCustomToken(auth, __initial_auth_token);
+        } else {
+          await signInAnonymously(auth);
+        }
+      } catch (e) {
+        console.error("Auth error", e);
+      }
+    };
+    initAuth();
+    const unsubscribe = onAuthStateChanged(auth, setUser);
+    return () => unsubscribe();
+  }, []);
+
+  useEffect(() => {
+    if (!user) return;
+
+    // Load Meals
+    const mealsRef = collection(db, 'artifacts', appId, 'users', user.uid, 'meals');
+    const unsubMeals = onSnapshot(mealsRef, (snap) => {
+      const data = snap.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+      setMealsHistory(data.sort((a, b) => b.id - a.id));
+    }, console.error);
+
+    // Load Activities
+    const actRef = collection(db, 'artifacts', appId, 'users', user.uid, 'activities');
+    const unsubAct = onSnapshot(actRef, (snap) => {
+      const data = snap.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+      setActivitiesHistory(data.sort((a, b) => b.id - a.id));
+    }, console.error);
+
+    // Load Profile
+    const profileRef = doc(db, 'artifacts', appId, 'users', user.uid, 'profile', 'data');
+    const unsubProfile = onSnapshot(profileRef, (snap) => {
+      if (snap.exists()) setProfile(snap.data());
+    }, console.error);
+
+    return () => { unsubMeals(); unsubAct(); unsubProfile(); };
+  }, [user]);
+
+  // --- Hilfsberechnungen ---
+  const todayStr = new Date().toLocaleDateString('de-DE');
+  
+  const calculateDailyGoal = () => {
+    let bmr;
+    if (profile.gender === 'male') {
+      bmr = (10 * profile.weight) + (6.25 * profile.height) - (5 * profile.age) + 5;
+    } else {
+      bmr = (10 * profile.weight) + (6.25 * profile.height) - (5 * profile.age) - 161;
+    }
+    return Math.round((bmr * profile.activityLevel) + profile.goal);
+  };
+
+  const todaysActivities = activitiesHistory.filter(a => a.date === todayStr);
+  const todaysBurned = todaysActivities.reduce((sum, a) => sum + (Number(a.burnedCalories) || 0), 0);
+  const baseDailyGoal = calculateDailyGoal();
+  const dailyGoal = baseDailyGoal + todaysBurned;
+
+  const getTotals = (items) => {
+    return items.reduce((acc, item) => ({
+      kalorien: acc.kalorien + (item.kalorien || 0),
+      protein: acc.protein + (item.protein || 0),
+      kohlenhydrate: acc.kohlenhydrate + (item.kohlenhydrate || 0),
+      fette: acc.fette + (item.fette || 0)
+    }), { kalorien: 0, protein: 0, kohlenhydrate: 0, fette: 0 });
+  };
+
+  // --- Funktionen ---
+  const saveProfileChange = async (newProfile) => {
+    setProfile(newProfile);
+    if (user) {
+      const profileRef = doc(db, 'artifacts', appId, 'users', user.uid, 'profile', 'data');
+      await setDoc(profileRef, newProfile).catch(console.error);
+    }
+  };
+
+  const handleImageUpload = (e) => {
+    const file = e.target.files[0];
+    if (!file) return;
+    setAnalysisResult(null);
+    setErrorMessage('');
+
+    const reader = new FileReader();
+    reader.onloadend = async () => {
+      const compressed = await compressImage(reader.result);
+      setSelectedImageStr(compressed);
+      processImage(compressed);
+    };
+    reader.readAsDataURL(file);
+  };
+
+  const processImage = async (dataUrl) => {
+    setIsAnalyzing(true);
+    setErrorMessage('');
+    const base64Data = dataUrl.split(',')[1];
+
+    try {
+      const result = await analyzeFoodImageWithRetry(base64Data);
+      setAnalysisResult({
+        ...result,
+        items: result.items.map(item => ({...item})),
+        originalItems: result.items.map(item => ({...item})) 
+      });
+    } catch (err) {
+      setErrorMessage("Fehler bei der Bildanalyse. Bitte versuche es noch einmal.");
+    } finally {
+      setIsAnalyzing(false);
+    }
+  };
+
+  const handleManualSubmit = async () => {
+    if (!manualFoodName) return;
+    setIsAnalyzingText(true);
+    setErrorMessage('');
+    
+    try {
+      // Wir starten die Text-Analyse und die Bild-Generierung gleichzeitig, um Zeit zu sparen
+      const textPromise = analyzeFoodTextWithRetry(manualFoodName);
+      const imagePromise = generateFoodImageWithRetry(manualFoodName).catch(e => {
+        console.error("Bildgenerierung fehlgeschlagen:", e);
+        return null; // Wenn das Bild fehlschlägt, soll die Speicherung trotzdem funktionieren
+      });
+
+      const [result, generatedImageStr] = await Promise.all([textPromise, imagePromise]);
+
+      if (generatedImageStr) {
+        const compressedGenImage = await compressImage(generatedImageStr);
+        setSelectedImageStr(compressedGenImage);
+      }
+
+      setAnalysisResult({
+        ...result,
+        items: result.items.map(item => ({...item})),
+        originalItems: result.items.map(item => ({...item}))
+      });
+    } catch (err) {
+      setErrorMessage("Fehler bei der Textanalyse. Bitte versuche es noch einmal.");
+    } finally {
+      setIsAnalyzingText(false);
+    }
+  };
+
+  const handleAiActivityAnalysis = async () => {
+    if (!newActivity.name) {
+        setActivityError("Bitte gib zuerst eine Sportart ein (z.B. '45 Min Radfahren').");
+        return;
+    }
+    
+    setIsAnalyzingActivity(true);
+    setActivityError('');
+    
+    try {
+        const result = await analyzeExerciseWithAI(newActivity.name, profile.weight);
+        setNewActivity({
+            ...newActivity,
+            name: result.name,
+            duration: result.dauer.toString(),
+            burnedCalories: result.kalorien.toString()
+        });
+        
+        // Speichere die Kalorien pro Minute für spätere manuelle Anpassungen der Dauer
+        if (result.dauer > 0) {
+            setActivityCalsPerMinute(result.kalorien / result.dauer);
+        } else {
+            setActivityCalsPerMinute(null);
+        }
+        
+    } catch (error) {
+        setActivityError("Fehler bei der KI-Berechnung. Bitte trage die Werte manuell ein.");
+        console.error(error);
+    } finally {
+        setIsAnalyzingActivity(false);
+    }
+  };
+
+  const handleDetailMengeChange = (e) => {
+    const newMengeStr = e.target.value;
+    const newMenge = parseFloat(newMengeStr);
+    setEditItemData(prev => {
+      const updated = { ...prev, menge: newMengeStr };
+      if (baseEditItemData && !isNaN(newMenge) && newMenge >= 0 && parseFloat(baseEditItemData.menge) > 0) {
+        const ratio = newMenge / parseFloat(baseEditItemData.menge);
+        updated.kalorien = Math.round(baseEditItemData.kalorien * ratio);
+        updated.protein = Math.round(baseEditItemData.protein * ratio);
+        updated.kohlenhydrate = Math.round(baseEditItemData.kohlenhydrate * ratio);
+        updated.fette = Math.round(baseEditItemData.fette * ratio);
+      } else if (newMengeStr === '') {
+        updated.kalorien = updated.protein = updated.kohlenhydrate = updated.fette = 0;
+      }
+      return updated;
+    });
+  };
+
+  const handleMacroChange = (field, valueStr) => {
+    const val = Number(valueStr);
+    const updated = { ...editItemData, [field]: val };
+    setEditItemData(updated);
+    setBaseEditItemData(updated);
+  };
+
+  const handleMengeChange = (index, newMengeStr) => {
+    const newMenge = parseFloat(newMengeStr);
+    setAnalysisResult(prev => {
+      const newItems = [...prev.items];
+      const item = { ...newItems[index] };
+      const original = prev.originalItems[index];
+      item.menge = newMengeStr;
+
+      if (!isNaN(newMenge) && newMenge >= 0 && original.menge > 0) {
+        const ratio = newMenge / original.menge;
+        item.kalorien = Math.round(original.kalorien * ratio);
+        item.protein = Math.round(original.protein * ratio);
+        item.kohlenhydrate = Math.round(original.kohlenhydrate * ratio);
+        item.fette = Math.round(original.fette * ratio);
+      } else if (newMengeStr === '') {
+        item.kalorien = item.protein = item.kohlenhydrate = item.fette = 0;
+      }
+      newItems[index] = item;
+      return { ...prev, items: newItems };
+    });
+  };
+
+  const saveMealToDaily = async () => {
+    if (!analysisResult || analysisResult.items.length === 0 || !user) return;
+
+    const cleanedItems = analysisResult.items.map(item => ({
+      ...item, menge: parseFloat(item.menge) || 0
+    }));
+    const totals = getTotals(cleanedItems);
+
+    const mealData = {
+      beschreibung: analysisResult.beschreibung,
+      gesamtNutriscore: analysisResult.gesamtNutriscore,
+      items: cleanedItems,
+      gesamtKalorien: totals.kalorien,
+      makros: { protein: totals.protein, kohlenhydrate: totals.kohlenhydrate, fette: totals.fette },
+      imageThumbnail: selectedImageStr
+    };
+
+    try {
+      if (editingMealId) {
+        const mealRef = doc(db, 'artifacts', appId, 'users', user.uid, 'meals', editingMealId.toString());
+        await setDoc(mealRef, { ...mealData, id: editingMealId, date: selectedHistoryDate || todayStr, time: new Date().toLocaleTimeString('de-DE', { hour: '2-digit', minute: '2-digit' }) }, { merge: true });
+        setEditingMealId(null);
+      } else {
+        const newId = Date.now().toString();
+        const mealRef = doc(db, 'artifacts', appId, 'users', user.uid, 'meals', newId);
+        await setDoc(mealRef, { ...mealData, id: newId, date: selectedHistoryDate || todayStr, time: new Date().toLocaleTimeString('de-DE', { hour: '2-digit', minute: '2-digit' }) });
+      }
+      setSelectedImageStr(null);
+      setAnalysisResult(null);
+      setManualFoodName('');
+      setActiveTab(selectedHistoryDate ? 'monthly' : 'daily');
+    } catch (e) {
+      console.error("Fehler beim Speichern", e);
+      setErrorMessage("Konnte Mahlzeit nicht speichern.");
+    }
+  };
+
+  const deleteMeal = async (id) => {
+    if (!user) return;
+    try {
+      const mealRef = doc(db, 'artifacts', appId, 'users', user.uid, 'meals', id.toString());
+      await deleteDoc(mealRef);
+    } catch (e) { console.error("Delete error", e); }
+  };
+
+  const handleActivityDurationChange = (e) => {
+    const newDurationStr = e.target.value;
+    const newDuration = parseFloat(newDurationStr);
+
+    setNewActivity(prev => {
+        const updated = { ...prev, duration: newDurationStr };
+        
+        // Wenn wir einen Kcal/Min Wert von der KI haben und die neue Dauer gültig ist,
+        // passen wir die Kalorien automatisch an.
+        if (activityCalsPerMinute !== null && !isNaN(newDuration) && newDuration >= 0) {
+            updated.burnedCalories = Math.round(newDuration * activityCalsPerMinute).toString();
+        } else if (newDurationStr === '') {
+            updated.burnedCalories = '';
+        }
+        
+        return updated;
+    });
+  };
+
+  const saveActivity = async () => {
+    if (!user || !newActivity.name || !newActivity.burnedCalories) return;
+    try {
+      const newId = Date.now().toString();
+      const actRef = doc(db, 'artifacts', appId, 'users', user.uid, 'activities', newId);
+      await setDoc(actRef, {
+        id: newId,
+        date: todayStr,
+        name: newActivity.name,
+        duration: Number(newActivity.duration) || 0,
+        burnedCalories: Number(newActivity.burnedCalories)
+      });
+      setNewActivity({ name: '', burnedCalories: '', duration: '' });
+      setActivityCalsPerMinute(null);
+      setIsAddingActivity(false);
+    } catch (e) { console.error("Error saving activity", e); }
+  };
+
+  const deleteActivity = async (id) => {
+    if (!user) return;
+    try {
+      const actRef = doc(db, 'artifacts', appId, 'users', user.uid, 'activities', id.toString());
+      await deleteDoc(actRef);
+    } catch (e) { console.error(e); }
+  };
+
+  // --- Rendering ---
+  const todaysMeals = mealsHistory.filter(m => m.date === todayStr);
+  const todaysCalories = todaysMeals.reduce((sum, meal) => sum + meal.gesamtKalorien, 0);
+
+  const renderScanTab = () => {
+    const currentTotals = analysisResult ? getTotals(analysisResult.items) : null;
+    return (
+      <div className="flex flex-col items-center animate-in fade-in zoom-in duration-300 pb-24">
+        <input type="file" accept="image/*" className="hidden" ref={fileInputRef} onChange={handleImageUpload} />
+        {!analysisResult && !isAnalyzing && !isAnalyzingText && (
+          <div className="w-full space-y-6 mt-2">
+            <button onClick={() => { if(fileInputRef.current){ fileInputRef.current.setAttribute('capture', 'environment'); fileInputRef.current.click(); } }} className="w-full flex items-center justify-center space-x-3 bg-emerald-600 hover:bg-emerald-700 text-white p-5 rounded-2xl shadow-lg shadow-emerald-200 transition-all active:scale-95">
+              <Camera size={28} />
+              <span className="text-lg font-semibold">Kamera öffnen</span>
+            </button>
+            
+            <button onClick={() => { if(fileInputRef.current){ fileInputRef.current.removeAttribute('capture'); fileInputRef.current.click(); } }} className="w-full flex items-center justify-center space-x-3 bg-white border-2 border-emerald-100 hover:border-emerald-300 text-emerald-700 p-5 rounded-2xl shadow-sm transition-all active:scale-95">
+              <Upload size={28} />
+              <span className="text-lg font-semibold">Foto hochladen</span>
+            </button>
+
+            <div className="relative flex items-center py-4">
+              <div className="flex-grow border-t border-gray-200"></div>
+              <span className="flex-shrink-0 mx-4 text-gray-400 text-sm">oder</span>
+              <div className="flex-grow border-t border-gray-200"></div>
+            </div>
+
+            <div className="w-full bg-white border-2 border-emerald-100 p-4 rounded-2xl shadow-sm">
+              <h3 className="text-gray-700 font-bold mb-3 text-sm">Manuell hinzufügen</h3>
+              <div className="flex gap-2">
+                <input
+                  type="text"
+                  placeholder="z.B. 1 Apfel oder 100g Haferflocken"
+                  className="flex-grow p-3 bg-gray-50 border border-gray-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                  value={manualFoodName}
+                  onChange={(e) => setManualFoodName(e.target.value)}
+                  onKeyDown={(e) => e.key === 'Enter' && handleManualSubmit()}
+                />
+                <button
+                  onClick={handleManualSubmit}
+                  disabled={!manualFoodName || isAnalyzingText}
+                  className="bg-emerald-600 hover:bg-emerald-700 text-white p-3 rounded-xl shadow-md transition-colors disabled:opacity-50 flex items-center justify-center min-w-[3rem]"
+                >
+                  {isAnalyzingText ? <RefreshCcw className="animate-spin" size={20} /> : <PlusCircle size={20} />}
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+        
+        {(isAnalyzing || isAnalyzingText) && (
+          <div className="w-full mt-8 flex flex-col items-center">
+            {isAnalyzing && selectedImageStr ? (
+              <div className="relative w-full aspect-square rounded-3xl overflow-hidden mb-6 shadow-xl opacity-60">
+                <img src={selectedImageStr} alt="Scan" className="w-full h-full object-cover" />
+                <div className="absolute inset-0 flex flex-col items-center justify-center bg-black/40 backdrop-blur-sm">
+                  <RefreshCcw className="text-white animate-spin mb-4" size={48} />
+                  <p className="text-white font-medium text-lg">KI analysiert Mahlzeit...</p>
+                </div>
+              </div>
+            ) : (
+              <div className="py-12 flex flex-col items-center justify-center space-y-4">
+                <RefreshCcw className="text-emerald-600 animate-spin mb-2" size={48} />
+                <p className="text-gray-600 font-medium text-lg text-center px-4">
+                  {isAnalyzingText ? "KI berechnet Werte & generiert Bild..." : "KI berechnet Nährwerte..."}
+                </p>
+              </div>
+            )}
+          </div>
+        )}
+
+        {errorMessage && (
+          <div className="w-full p-4 mt-4 bg-red-50 text-red-700 rounded-xl text-center">
+            {errorMessage}
+            <button onClick={() => { setSelectedImageStr(null); setAnalysisResult(null); setErrorMessage(''); setManualFoodName(''); }} className="mt-2 block w-full text-sm font-semibold underline">Zurück</button>
+          </div>
+        )}
+
+        {!isAnalyzing && !isAnalyzingText && analysisResult && (
+          <div className="w-full mt-4 pb-20">
+             <div className="relative w-full h-48 sm:h-64 rounded-t-3xl overflow-hidden shadow-md bg-emerald-700 flex justify-center items-center">
+               {selectedImageStr ? (
+                 <img src={selectedImageStr} alt="Ergebnis" className="w-full h-full object-cover" />
+               ) : (
+                 <Utensils size={64} className="text-emerald-400 opacity-30" />
+               )}
+               <div className="absolute top-4 right-4 bg-black/60 backdrop-blur-md text-white px-3 py-1 rounded-full text-sm font-medium flex items-center shadow-lg">
+                 <Activity size={16} className="mr-1 text-emerald-400"/> {currentTotals.kalorien} kcal
+               </div>
+               {analysisResult.gesamtNutriscore && (
+                 <div className={`absolute top-4 left-4 px-3 py-1 rounded-full text-sm font-bold flex items-center shadow-lg border-2 border-white ${getNutriColor(analysisResult.gesamtNutriscore)}`}>
+                   Nutri-Score {analysisResult.gesamtNutriscore}
+                 </div>
+               )}
+               <div className="absolute bottom-8 left-4 right-4 flex justify-between gap-2 z-0">
+                 <div className="bg-black/60 backdrop-blur-md text-white px-2 py-1.5 rounded-xl text-xs font-medium flex-1 text-center shadow-lg border border-white/20">
+                   <span className="block text-[10px] text-gray-300 uppercase mb-0.5 tracking-wider">Protein</span>
+                   {currentTotals.protein}g
+                 </div>
+                 <div className="bg-black/60 backdrop-blur-md text-white px-2 py-1.5 rounded-xl text-xs font-medium flex-1 text-center shadow-lg border border-white/20">
+                   <span className="block text-[10px] text-gray-300 uppercase mb-0.5 tracking-wider">Carbs</span>
+                   {currentTotals.kohlenhydrate}g
+                 </div>
+                 <div className="bg-black/60 backdrop-blur-md text-white px-2 py-1.5 rounded-xl text-xs font-medium flex-1 text-center shadow-lg border border-white/20">
+                   <span className="block text-[10px] text-gray-300 uppercase mb-0.5 tracking-wider">Fett</span>
+                   {currentTotals.fette}g
+                 </div>
+               </div>
+            </div>
+            <div className="bg-white rounded-b-3xl -mt-6 relative z-10 p-5 shadow-sm border border-gray-100">
+              <input type="text" value={analysisResult.beschreibung} onChange={(e) => setAnalysisResult({...analysisResult, beschreibung: e.target.value})} className="text-xl font-bold text-gray-800 mb-4 w-full border-b border-transparent focus:border-emerald-500 focus:outline-none bg-transparent" />
+              <div className="space-y-3">
+                {analysisResult.items.map((item, idx) => (
+                  editingItemIndex === idx ? (
+                    <div key={idx} className="flex flex-col p-4 bg-emerald-50 rounded-xl border border-emerald-200 shadow-sm animate-in fade-in zoom-in-95 duration-200">
+                      <div className="mb-3 flex justify-between items-center">
+                        <div className="flex items-center space-x-2">
+                          <span className="font-bold text-emerald-800">Zutat anpassen</span>
+                          {editItemData.nutriscore && (
+                            <span className={`px-2 py-0.5 rounded text-[10px] font-bold shadow-sm ${getNutriColor(editItemData.nutriscore)}`}>
+                              {editItemData.nutriscore}
+                            </span>
+                          )}
+                        </div>
+                        <button onClick={() => { setEditingItemIndex(null); setBaseEditItemData(null); }} className="text-gray-400 hover:text-gray-600"><X size={20} /></button>
+                      </div>
+                      
+                      <label className="text-xs font-bold text-emerald-700 mb-1">Lebensmittel</label>
+                      <input 
+                        type="text" 
+                        value={editItemData.name} 
+                        onChange={e => setEditItemData({...editItemData, name: e.target.value})} 
+                        className="w-full mb-3 p-2.5 bg-white border border-gray-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-emerald-500 font-medium"
+                        placeholder="z.B. Avocado"
+                      />
+                      
+                      <div className="flex gap-2 mb-3">
+                        <div className="w-1/2">
+                          <label className="text-xs font-bold text-emerald-700 mb-1">Menge</label>
+                          <input 
+                            type="number" 
+                            value={editItemData.menge} 
+                            onChange={handleDetailMengeChange} 
+                            className="w-full p-2.5 bg-white border border-gray-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                          />
+                        </div>
+                        <div className="w-1/2">
+                          <label className="text-xs font-bold text-emerald-700 mb-1">Einheit</label>
+                          <input 
+                            type="text" 
+                            value={editItemData.einheit} 
+                            onChange={e => setEditItemData({...editItemData, einheit: e.target.value})} 
+                            className="w-full p-2.5 bg-white border border-gray-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                          />
+                        </div>
+                      </div>
+                      
+                      <button 
+                        onClick={updateItemFromAI} 
+                        disabled={isFetchingFoodData || !editItemData.name} 
+                        className="w-full flex items-center justify-center space-x-2 bg-blue-100 hover:bg-blue-200 text-blue-700 p-2.5 rounded-lg font-semibold mb-4 transition-colors disabled:opacity-50"
+                      >
+                        {isFetchingFoodData ? <RefreshCcw className="animate-spin" size={18} /> : <Database size={18} />}
+                        <span>Werte aus KI-Datenbank laden</span>
+                      </button>
+
+                      <div className="grid grid-cols-4 gap-2 mb-4 text-center">
+                        <div>
+                           <label className="block text-[10px] text-gray-500 uppercase font-bold mb-1">Kcal</label>
+                           <input type="number" value={editItemData.kalorien} onChange={e => handleMacroChange('kalorien', e.target.value)} className="w-full p-2 bg-white border border-gray-200 rounded text-center text-sm font-semibold focus:ring-1 focus:ring-emerald-500 outline-none"/>
+                        </div>
+                        <div>
+                           <label className="block text-[10px] text-gray-500 uppercase font-bold mb-1">Prot</label>
+                           <input type="number" value={editItemData.protein} onChange={e => handleMacroChange('protein', e.target.value)} className="w-full p-2 bg-white border border-gray-200 rounded text-center text-sm font-semibold focus:ring-1 focus:ring-emerald-500 outline-none"/>
+                        </div>
+                        <div>
+                           <label className="block text-[10px] text-gray-500 uppercase font-bold mb-1">Carbs</label>
+                           <input type="number" value={editItemData.kohlenhydrate} onChange={e => handleMacroChange('kohlenhydrate', e.target.value)} className="w-full p-2 bg-white border border-gray-200 rounded text-center text-sm font-semibold focus:ring-1 focus:ring-emerald-500 outline-none"/>
+                        </div>
+                        <div>
+                           <label className="block text-[10px] text-gray-500 uppercase font-bold mb-1">Fett</label>
+                           <input type="number" value={editItemData.fette} onChange={e => handleMacroChange('fette', e.target.value)} className="w-full p-2 bg-white border border-gray-200 rounded text-center text-sm font-semibold focus:ring-1 focus:ring-emerald-500 outline-none"/>
+                        </div>
+                      </div>
+
+                      <button onClick={saveItemEdit} className="w-full bg-emerald-600 hover:bg-emerald-700 text-white p-3 rounded-lg font-bold shadow-sm transition-colors">
+                        Änderungen übernehmen
+                      </button>
+                    </div>
+                  ) : (
+                    <div key={idx} className="flex flex-col p-3 bg-gray-50 rounded-xl border border-gray-100">
+                      <div className="flex justify-between items-start mb-2">
+                        <div className="flex items-center space-x-2 flex-1 pr-2">
+                          <p className="font-semibold text-gray-800 line-clamp-1">{item.name}</p>
+                          {item.nutriscore && (
+                            <span className={`w-5 h-5 flex-shrink-0 rounded flex items-center justify-center text-[10px] font-bold shadow-sm ${getNutriColor(item.nutriscore)}`} title={`Nutri-Score: ${item.nutriscore}`}>
+                              {item.nutriscore}
+                            </span>
+                          )}
+                        </div>
+                        <div className="flex items-center space-x-2 flex-shrink-0">
+                          <button onClick={() => { setEditingItemIndex(idx); setEditItemData({...item}); setBaseEditItemData({...item}); }} className="text-gray-400 hover:text-blue-500 p-1"><Pencil size={18} /></button>
+                          <button onClick={() => {
+                            const newItems = analysisResult.items.filter((_, i) => i !== idx);
+                            const newOrig = analysisResult.originalItems.filter((_, i) => i !== idx);
+                            setAnalysisResult({...analysisResult, items: newItems, originalItems: newOrig});
+                          }} className="text-gray-400 hover:text-red-500 p-1"><Trash2 size={18} /></button>
+                        </div>
+                      </div>
+                      <div className="flex justify-between items-center">
+                        <div className="flex items-center space-x-1 bg-white border rounded-lg px-2 py-1">
+                          <input type="number" value={item.menge} onChange={(e) => handleMengeChange(idx, e.target.value)} className="w-14 text-center font-bold text-emerald-700 bg-transparent focus:outline-none" />
+                          <span className="text-sm font-medium text-gray-500">{item.einheit}</span>
+                        </div>
+                        <div className="font-bold text-gray-700">{item.kalorien || 0} kcal</div>
+                      </div>
+                    </div>
+                  )
+                ))}
+              </div>
+              <div className="mt-6 pt-4 border-t flex justify-between items-center">
+                <span className="font-bold text-gray-800 text-lg">Gesamt:</span>
+                <span className="font-bold text-emerald-600 text-2xl">{currentTotals.kalorien} kcal</span>
+              </div>
+              <div className="flex gap-3 mt-6">
+                <button onClick={() => { setSelectedImageStr(null); setAnalysisResult(null); setManualFoodName(''); setActiveTab('daily'); }} className="flex-1 py-3 bg-gray-100 rounded-xl font-semibold">Abbrechen</button>
+                <button onClick={saveMealToDaily} disabled={analysisResult.items.length === 0} className="flex-[2] py-3 text-white font-bold bg-emerald-600 rounded-xl disabled:opacity-50 flex justify-center"><PlusCircle className="mr-2" /> Speichern</button>
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
+    );
+  };
+
+  const renderDailyTab = () => {
+    const remainingCalories = dailyGoal - todaysCalories;
+    const progressPercent = Math.min((todaysCalories / dailyGoal) * 100, 100);
+    const isOverLimit = remainingCalories < 0;
+
+    return (
+    <div className="animate-in fade-in slide-in-from-bottom-4 duration-300 pb-24">
+      <div className="bg-emerald-600 text-white p-6 rounded-3xl shadow-lg mb-6 relative overflow-hidden">
+        <h2 className="text-emerald-100 font-medium mb-1">Heute konsumiert</h2>
+        <div className="text-4xl font-extrabold flex items-baseline gap-1 mb-4">
+          {todaysCalories} <span className="text-lg font-normal text-emerald-200">/ {dailyGoal} kcal</span>
+        </div>
+        <div className="w-full h-3 bg-emerald-800 rounded-full mb-3">
+          <div className={`h-full rounded-full transition-all ${isOverLimit ? 'bg-red-400' : 'bg-white'}`} style={{ width: `${progressPercent}%` }}></div>
+        </div>
+        <div className="flex justify-between items-center text-sm font-medium">
+          <span><CheckCircle2 size={16} className="inline mr-1"/>{todaysMeals.length} Mahlzeiten</span>
+          <span className={`px-3 py-1 rounded-full ${isOverLimit ? 'bg-red-500 text-white' : 'bg-emerald-400 text-emerald-950'}`}>
+            {isOverLimit ? `${Math.abs(remainingCalories)} kcal zu viel` : `${remainingCalories} kcal übrig`}
+          </span>
+        </div>
+      </div>
+
+      {isAddingActivity ? (
+        <div className="bg-white p-4 rounded-2xl shadow-sm border border-emerald-100 mb-6 animate-in fade-in">
+          <div className="flex justify-between items-center mb-3">
+              <h4 className="font-bold text-gray-800 flex items-center gap-2"><Dumbbell size={18} className="text-emerald-600"/> Sport eintragen</h4>
+              <button onClick={() => { setIsAddingActivity(false); setActivityError(''); }} className="text-gray-400 hover:text-gray-600"><X size={20} /></button>
+          </div>
+          
+          <div className="mb-3">
+              <input type="text" placeholder="z.B. 45 Min Joggen oder Brustschwimmen" className="w-full p-3 bg-gray-50 border border-gray-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-emerald-500" value={newActivity.name} onChange={e=>setNewActivity({...newActivity, name: e.target.value})} onKeyDown={(e) => e.key === 'Enter' && handleAiActivityAnalysis()} />
+              <button 
+                  onClick={handleAiActivityAnalysis}
+                  disabled={!newActivity.name || isAnalyzingActivity}
+                  className="w-full mt-2 flex items-center justify-center gap-2 p-2.5 bg-blue-50 text-blue-700 font-semibold rounded-xl border border-blue-100 hover:bg-blue-100 transition-colors disabled:opacity-50"
+              >
+                  {isAnalyzingActivity ? <RefreshCcw className="animate-spin" size={18} /> : <Activity size={18} />}
+                  Mit KI berechnen (Körpergewicht: {profile.weight}kg)
+              </button>
+          </div>
+
+          {activityError && <p className="text-red-500 text-xs font-semibold mb-3 text-center">{activityError}</p>}
+
+          <div className="flex gap-3 mb-4">
+            <input type="number" placeholder="Dauer (Min)" className="w-1/2 p-3 bg-gray-50 border border-gray-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-emerald-500" value={newActivity.duration} onChange={handleActivityDurationChange} />
+            <input type="number" placeholder="Verbrannte Kcal" className="w-1/2 p-3 bg-emerald-50 border border-emerald-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-emerald-500 font-bold text-emerald-700 placeholder-emerald-400" value={newActivity.burnedCalories} onChange={e=>{ setNewActivity({...newActivity, burnedCalories: e.target.value}); setActivityCalsPerMinute(null); }} />
+          </div>
+          <button onClick={saveActivity} disabled={!newActivity.name || !newActivity.burnedCalories} className="w-full p-3 bg-emerald-600 text-white rounded-xl font-bold hover:bg-emerald-700 disabled:opacity-50 transition-colors">Aktivität speichern</button>
+        </div>
+      ) : (
+        <button onClick={() => { setIsAddingActivity(true); setActivityCalsPerMinute(null); setNewActivity({ name: '', burnedCalories: '', duration: '' }); }} className="w-full flex items-center justify-center gap-2 p-4 bg-blue-50 text-blue-600 font-bold rounded-2xl mb-6 hover:bg-blue-100 transition-colors border border-blue-100 shadow-sm">
+          <Dumbbell size={20} /> Sportaktivität eintragen
+        </button>
+      )}
+
+      {todaysActivities.length > 0 && (
+        <div className="mb-6">
+          <h3 className="font-bold text-gray-800 text-lg mb-3">Heutiger Sport</h3>
+          <div className="space-y-2">
+            {todaysActivities.map(act => (
+               <div key={act.id} className="flex justify-between items-center bg-white p-3 rounded-xl border border-blue-100 shadow-sm">
+                 <div className="flex items-center gap-3">
+                    <div className="bg-blue-100 text-blue-600 p-2 rounded-lg"><Dumbbell size={16}/></div>
+                    <div>
+                      <p className="font-semibold text-gray-800 text-sm">{act.name}</p>
+                      {act.duration > 0 && <p className="text-xs text-gray-500">{act.duration} Min.</p>}
+                    </div>
+                 </div>
+                 <div className="flex items-center gap-4">
+                   <span className="font-bold text-blue-600">+{act.burnedCalories} kcal</span>
+                   <button onClick={() => deleteActivity(act.id)} className="text-gray-400 hover:text-red-500"><Trash2 size={16}/></button>
+                 </div>
+               </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      <h3 className="font-bold text-gray-800 text-lg mb-4">Mahlzeiten <span className="text-sm font-normal text-gray-400">{todayStr}</span></h3>
+      <div className="space-y-4">
+        {todaysMeals.length === 0 ? (
+          <div className="text-center py-12 bg-gray-50 rounded-2xl border border-dashed border-gray-200">
+            <Utensils className="mx-auto text-gray-300 mb-3" size={40} />
+            <p className="text-gray-500">Noch keine Mahlzeiten für heute getrackt.</p>
+          </div>
+        ) : (
+          todaysMeals.map(meal => (
+            <div key={meal.id} className="bg-white p-4 rounded-2xl shadow-sm border border-gray-100 flex gap-4 items-start relative group">
+              <div className="absolute -top-2 -right-2 flex gap-1 z-10">
+                <button onClick={() => {
+                  setEditingMealId(meal.id);
+                  setSelectedImageStr(meal.imageThumbnail);
+                  setAnalysisResult({ beschreibung: meal.beschreibung, gesamtNutriscore: meal.gesamtNutriscore, items: meal.items, originalItems: meal.items });
+                  setActiveTab('scan');
+                }} className="bg-white border text-blue-500 p-1.5 rounded-full"><Pencil size={14} /></button>
+                <button onClick={() => deleteMeal(meal.id)} className="bg-white border text-red-500 p-1.5 rounded-full"><Trash2 size={14} /></button>
+              </div>
+              <div className="w-16 h-16 rounded-xl overflow-hidden flex-shrink-0 bg-gray-100 relative">
+                {meal.imageThumbnail ? <img src={meal.imageThumbnail} className="w-full h-full object-cover" /> : <div className="w-full h-full flex items-center justify-center text-gray-400"><Utensils size={20}/></div>}
+                {meal.gesamtNutriscore && (
+                  <div className={`absolute bottom-1 right-1 w-5 h-5 rounded flex items-center justify-center text-[10px] font-black shadow-sm border border-white/50 ${getNutriColor(meal.gesamtNutriscore)}`}>
+                    {meal.gesamtNutriscore}
+                  </div>
+                )}
+              </div>
+              <div className="flex-grow pt-1">
+                <h4 className="font-semibold text-gray-800 text-sm">{meal.beschreibung}</h4>
+                <p className="text-xs text-gray-500 mt-1 line-clamp-1">{meal.items.map(i => `${i.menge}${i.einheit} ${i.name}`).join(', ')}</p>
+                <div className="mt-2 text-right"><span className="font-bold text-emerald-600">{meal.gesamtKalorien} kcal</span></div>
+              </div>
+            </div>
+          ))
+        )}
+      </div>
+    </div>
+  )};
+
+  const renderMonthlyTab = () => {
+    if (selectedHistoryDate) {
+      const historyMeals = mealsHistory.filter(m => m.date === selectedHistoryDate);
+      const historyActs = activitiesHistory.filter(a => a.date === selectedHistoryDate);
+      const historyCals = historyMeals.reduce((sum, m) => sum + m.gesamtKalorien, 0);
+      const historyBurned = historyActs.reduce((sum, a) => sum + Number(a.burnedCalories), 0);
+
+      return (
+        <div className="animate-in fade-in slide-in-from-right-4 duration-300 pb-24">
+          <button onClick={() => setSelectedHistoryDate(null)} className="flex items-center text-emerald-600 font-semibold mb-6 hover:text-emerald-700">
+            <ChevronLeft size={20} className="mr-1" /> Zurück zur Übersicht
+          </button>
+          <div className="bg-emerald-50 p-6 rounded-3xl border border-emerald-100 mb-6 text-center">
+            <h2 className="text-xl font-bold text-gray-800">{selectedHistoryDate}</h2>
+            <div className="text-3xl font-extrabold text-emerald-600 mt-2">{historyCals} <span className="text-sm font-normal">kcal konsumiert</span></div>
+            {historyBurned > 0 && <div className="text-lg font-bold text-blue-600 mt-1">{historyBurned} <span className="text-sm font-normal">kcal verbrannt</span></div>}
+          </div>
+          <div className="space-y-4">
+             {historyMeals.length === 0 ? (
+               <p className="text-center text-gray-500 py-8 bg-white rounded-xl border border-dashed border-gray-200">Keine Mahlzeiten an diesem Tag.</p>
+             ) : (
+               historyMeals.map(meal => (
+                 <div key={meal.id} className="bg-white p-4 rounded-2xl shadow-sm border border-gray-100 flex gap-4 items-start relative group">
+                   <div className="absolute -top-2 -right-2 flex gap-1 z-10">
+                     <button onClick={() => {
+                       setEditingMealId(meal.id);
+                       setSelectedImageStr(meal.imageThumbnail);
+                       setAnalysisResult({ beschreibung: meal.beschreibung, gesamtNutriscore: meal.gesamtNutriscore, items: meal.items, originalItems: meal.items });
+                       setActiveTab('scan');
+                     }} className="bg-white border text-blue-500 p-1.5 rounded-full shadow-sm hover:bg-blue-50"><Pencil size={14} /></button>
+                     <button onClick={() => deleteMeal(meal.id)} className="bg-white border text-red-500 p-1.5 rounded-full shadow-sm hover:bg-red-50"><Trash2 size={14} /></button>
+                   </div>
+                   <div className="w-16 h-16 rounded-xl overflow-hidden flex-shrink-0 bg-gray-100 relative">
+                     {meal.imageThumbnail ? <img src={meal.imageThumbnail} className="w-full h-full object-cover" /> : <div className="w-full h-full flex items-center justify-center text-gray-400"><Utensils size={20}/></div>}
+                     {meal.gesamtNutriscore && (
+                       <div className={`absolute bottom-1 right-1 w-5 h-5 rounded flex items-center justify-center text-[10px] font-black shadow-sm border border-white/50 ${getNutriColor(meal.gesamtNutriscore)}`}>
+                         {meal.gesamtNutriscore}
+                       </div>
+                     )}
+                   </div>
+                   <div className="flex-grow pt-1">
+                     <div className="flex justify-between items-start">
+                        <h4 className="font-semibold text-gray-800 text-sm line-clamp-1 pr-2">{meal.beschreibung}</h4>
+                        <span className="text-[10px] text-gray-400 whitespace-nowrap">{meal.time}</span>
+                     </div>
+                     <p className="text-xs text-gray-500 mt-1 line-clamp-2">{meal.items.map(i => `${i.menge}${i.einheit} ${i.name}`).join(', ')}</p>
+                     <div className="mt-2 text-right"><span className="font-bold text-emerald-600">{meal.gesamtKalorien} kcal</span></div>
+                   </div>
+                 </div>
+               ))
+             )}
+          </div>
+        </div>
+      );
+    }
+
+    const parseDateStr = (dStr) => {
+       const parts = dStr.split('.');
+       if (parts.length === 3) return new Date(parts[2], parts[1]-1, parts[0]).getTime();
+       return 0;
+    };
+
+    const chartDays = chartView === 'week' ? 7 : 30;
+    const chartData = [];
+    const today = new Date();
+    for (let i = chartDays - 1; i >= 0; i--) {
+      const d = new Date(today);
+      d.setDate(d.getDate() - i);
+      const dateStr = d.toLocaleDateString('de-DE'); 
+      const shortDate = d.toLocaleDateString('de-DE', { day: '2-digit', month: '2-digit' });
+      const dayMeals = mealsHistory.filter(m => m.date === dateStr);
+      const dayActs = activitiesHistory.filter(a => a.date === dateStr);
+      const consumed = dayMeals.reduce((sum, m) => sum + m.gesamtKalorien, 0);
+      const burned = dayActs.reduce((sum, a) => sum + Number(a.burnedCalories), 0);
+      chartData.push({ date: dateStr, shortDate: shortDate, Konsumiert: consumed, Verbrannt: burned, Ziel: calculateDailyGoal() + burned });
+    }
+
+    const CustomTooltip = ({ active, payload }) => {
+      if (active && payload && payload.length) {
+        return (
+          <div className="bg-white p-3 rounded-xl shadow-lg border border-gray-100 text-sm z-50">
+            <p className="font-bold text-gray-800 mb-2">{payload[0].payload.date}</p>
+            {payload.map((entry, index) => (
+              <div key={index} className="flex items-center gap-2 mt-1">
+                <div className="w-3 h-3 rounded-full" style={{ backgroundColor: entry.color }} />
+                <span className="text-gray-600">{entry.name}:</span>
+                <span className="font-bold text-gray-900">{entry.value} kcal</span>
+              </div>
+            ))}
+          </div>
+        );
+      }
+      return null;
+    };
+
+    const daysMap = {};
+    mealsHistory.forEach(m => { if(!daysMap[m.date]) daysMap[m.date] = 0; daysMap[m.date] += m.gesamtKalorien; });
+    const entries = Object.entries(daysMap).sort((a,b) => parseDateStr(b[0]) - parseDateStr(a[0]));
+
+    return (
+      <div className="animate-in fade-in duration-300 pb-24">
+        <h2 className="text-2xl font-bold text-gray-800 mb-2">Statistik & Historie</h2>
+        <p className="text-gray-500 mb-6">Behalte deinen Fortschritt im Blick.</p>
+
+        <div className="bg-white rounded-3xl p-5 border border-gray-100 shadow-sm mb-6">
+          <div className="flex justify-between items-center mb-6">
+             <h3 className="font-bold text-gray-800">Dein Verlauf</h3>
+             <div className="bg-gray-100 p-1 rounded-xl flex shadow-inner">
+               <button onClick={() => setChartView('week')} className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all ${chartView === 'week' ? 'bg-white text-emerald-600 shadow-sm' : 'text-gray-500'}`}>7 Tage</button>
+               <button onClick={() => setChartView('month')} className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all ${chartView === 'month' ? 'bg-white text-emerald-600 shadow-sm' : 'text-gray-500'}`}>30 Tage</button>
+             </div>
+          </div>
+          <div className="h-56 w-full -ml-4">
+            <ResponsiveContainer width="100%" height="100%">
+              <ComposedChart data={chartData} margin={{ top: 10, right: 10, left: 0, bottom: 0 }}>
+                <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#f3f4f6" />
+                <XAxis dataKey="shortDate" axisLine={false} tickLine={false} tick={{ fontSize: 10, fill: '#9ca3af' }} dy={10} />
+                <YAxis axisLine={false} tickLine={false} tick={{ fontSize: 10, fill: '#9ca3af' }} />
+                <RechartsTooltip content={<CustomTooltip />} cursor={{ fill: 'transparent' }} />
+                <Bar dataKey="Konsumiert" fill="#10B981" radius={[4, 4, 0, 0]} maxBarSize={chartView === 'week' ? 40 : 12} />
+                <Bar dataKey="Verbrannt" fill="#3B82F6" radius={[4, 4, 0, 0]} maxBarSize={chartView === 'week' ? 40 : 12} />
+                <Line type="monotone" dataKey="Ziel" stroke="#F59E0B" strokeWidth={2} dot={false} strokeDasharray="5 5" />
+              </ComposedChart>
+            </ResponsiveContainer>
+          </div>
+        </div>
+
+        <h3 className="font-bold text-gray-800 mb-4">Gespeicherte Tage</h3>
+        <div className="space-y-3">
+          {entries.length === 0 ? <p className="text-center text-gray-400 py-6 bg-white rounded-xl">Noch keine Historie.</p> : (
+            entries.map(([date, cals], idx) => (
+              <div key={idx} onClick={() => setSelectedHistoryDate(date)} className="flex justify-between items-center bg-white p-4 rounded-xl border border-gray-100 shadow-sm cursor-pointer hover:border-emerald-300">
+                <div className="flex items-center space-x-3">
+                  <CalendarDays size={20} className="text-emerald-500" />
+                  <span className="font-medium text-gray-700">{date}</span>
+                </div>
+                <div className="flex items-center space-x-3">
+                  <span className="font-bold text-gray-800">{cals} <span className="text-xs font-normal text-gray-500">kcal</span></span>
+                  <ChevronRight size={18} className="text-gray-300" />
+                </div>
+              </div>
+            ))
+          )}
+        </div>
+      </div>
+    );
+  };
+
+  const renderProfileTab = () => (
+    <div className="animate-in fade-in duration-300 pb-24">
+      <h2 className="text-2xl font-bold text-gray-800 mb-2">Dein Profil</h2>
+      <p className="text-gray-500 mb-6">Wir berechnen deinen Kalorienbedarf basierend auf diesen Angaben.</p>
+      <div className="bg-white p-5 rounded-2xl shadow-sm border border-gray-100 space-y-5">
+        <div>
+          <label className="block text-sm font-semibold text-gray-700 mb-2">Geschlecht</label>
+          <div className="flex gap-3">
+            <button onClick={() => saveProfileChange({...profile, gender: 'female'})} className={`flex-1 py-2 rounded-xl border ${profile.gender === 'female' ? 'bg-emerald-50 border-emerald-500 text-emerald-700 font-bold' : 'border-gray-200 text-gray-600'}`}>Weiblich</button>
+            <button onClick={() => saveProfileChange({...profile, gender: 'male'})} className={`flex-1 py-2 rounded-xl border ${profile.gender === 'male' ? 'bg-emerald-50 border-emerald-500 text-emerald-700 font-bold' : 'border-gray-200 text-gray-600'}`}>Männlich</button>
+          </div>
+        </div>
+        <div className="grid grid-cols-3 gap-3">
+          <div>
+            <label className="block text-sm font-semibold text-gray-700 mb-1">Alter</label>
+            <input type="number" value={profile.age} onChange={(e) => saveProfileChange({...profile, age: Number(e.target.value)})} className="w-full bg-gray-50 border border-gray-200 rounded-xl p-3 text-center focus:outline-none"/>
+          </div>
+          <div>
+            <label className="block text-sm font-semibold text-gray-700 mb-1">Gew. (kg)</label>
+            <input type="number" value={profile.weight} onChange={(e) => saveProfileChange({...profile, weight: Number(e.target.value)})} className="w-full bg-gray-50 border border-gray-200 rounded-xl p-3 text-center focus:outline-none"/>
+          </div>
+          <div>
+            <label className="block text-sm font-semibold text-gray-700 mb-1">Größe (cm)</label>
+            <input type="number" value={profile.height} onChange={(e) => saveProfileChange({...profile, height: Number(e.target.value)})} className="w-full bg-gray-50 border border-gray-200 rounded-xl p-3 text-center focus:outline-none"/>
+          </div>
+        </div>
+        <div>
+          <label className="block text-sm font-semibold text-gray-700 mb-2">Aktivitätslevel</label>
+          <select value={profile.activityLevel} onChange={(e) => saveProfileChange({...profile, activityLevel: Number(e.target.value)})} className="w-full bg-gray-50 border border-gray-200 rounded-xl p-3 focus:outline-none">
+            <option value={1.2}>Sitzend (Büro, keine Bewegung)</option>
+            <option value={1.375}>Leicht aktiv (1-3x Woche Sport)</option>
+            <option value={1.55}>Moderat aktiv (3-5x Woche Sport)</option>
+            <option value={1.725}>Sehr aktiv (Täglich Sport)</option>
+          </select>
+        </div>
+        <div>
+          <label className="block text-sm font-semibold text-gray-700 mb-2">Dein Ziel</label>
+          <select value={profile.goal} onChange={(e) => saveProfileChange({...profile, goal: Number(e.target.value)})} className="w-full bg-gray-50 border border-gray-200 rounded-xl p-3 focus:outline-none">
+            <option value={-500}>Abnehmen (-500 kcal)</option>
+            <option value={0}>Gewicht halten (±0 kcal)</option>
+            <option value={500}>Zunehmen (+500 kcal)</option>
+          </select>
+        </div>
+      </div>
+    </div>
+  );
+
+  return (
+    <div className="min-h-screen bg-gray-50 font-sans text-gray-900 flex justify-center">
+      <div className="w-full max-w-md bg-white min-h-screen shadow-2xl relative flex flex-col">
+        <header className="px-6 py-5 bg-white sticky top-0 z-20 flex justify-between items-center shadow-sm">
+          <div className="flex items-center space-x-2">
+            <div className="bg-emerald-600 p-1.5 rounded-lg text-white"><Camera size={20} /></div>
+            <h1 className="text-xl font-black tracking-tight text-gray-800">Nanis <span className="text-emerald-600">KaloSnap</span></h1>
+          </div>
+        </header>
+
+        <main className="flex-grow p-6 overflow-y-auto">
+          {activeTab === 'scan' && renderScanTab()}
+          {activeTab === 'daily' && renderDailyTab()}
+          {activeTab === 'monthly' && renderMonthlyTab()}
+          {activeTab === 'profile' && renderProfileTab()}
+        </main>
+
+        <nav className="bg-white border-t border-gray-100 fixed bottom-0 w-full max-w-md pb-safe">
+          <div className="flex justify-around items-center p-3">
+            <button onClick={() => { setActiveTab('daily'); setSelectedHistoryDate(null); }} className={`flex flex-col items-center p-2 rounded-xl transition-colors ${activeTab === 'daily' ? 'text-emerald-600 bg-emerald-50' : 'text-gray-400'}`}>
+              <List size={24} className="mb-1" />
+              <span className="text-[10px] font-semibold">Heute</span>
+            </button>
+            <button onClick={() => { setActiveTab('monthly'); setSelectedHistoryDate(null); }} className={`flex flex-col items-center p-2 rounded-xl transition-colors ${activeTab === 'monthly' ? 'text-emerald-600 bg-emerald-50' : 'text-gray-400'}`}>
+              <BarChart2 size={24} className="mb-1" />
+              <span className="text-[10px] font-semibold">Statistik</span>
+            </button>
+            <button onClick={() => { setActiveTab('scan'); setSelectedImageStr(null); setAnalysisResult(null); setEditingMealId(null); setSelectedHistoryDate(null); setManualFoodName(''); }} className="-mt-8 bg-emerald-600 text-white p-4 rounded-full shadow-lg shadow-emerald-200 border-4 border-white transition-transform active:scale-95 relative z-10">
+              <Camera size={28} />
+            </button>
+            <button onClick={() => { setActiveTab('profile'); setSelectedHistoryDate(null); }} className={`flex flex-col items-center p-2 rounded-xl transition-colors ${activeTab === 'profile' ? 'text-emerald-600 bg-emerald-50' : 'text-gray-400'}`}>
+              <User size={24} className="mb-1" />
+              <span className="text-[10px] font-semibold">Profil</span>
+            </button>
+          </div>
+        </nav>
+      </div>
+    </div>
+  );
+}
